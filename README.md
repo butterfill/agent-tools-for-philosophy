@@ -204,6 +204,18 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
 
 ---
 
+### Optional Codex skill
+
+After installing the CLI tools, run this from the checkout on each machine, substituting existing project roots.
+
+```sh
+uv run install-skill.py ../my-project "$HOME/Documents/lecture notes"
+```
+
+In a new Codex session in a selected project, try `$agent-tools Check the citations in draft.md against the full texts.` Automatic invocation is disabled.
+
+The installer links `.agents/skills/agent-tools` to this checkout and adds a local Git exclude at Git roots. Keep the checkout in place. Pulling updates refreshes the skill. Repeating the command is safe. To remove the skill, unlink the project symlink. If you move the checkout, unlink the old link before reinstalling.
+
 ## Usage
 
 ### For AI Agents
