@@ -135,32 +135,31 @@ missing_log_file="missing-fulltext.txt"
 action_failed=false
 missing_any=false
 
-extract_latex_key_group() {
-  local input="$1"
-  printf '%s\n' "$input" |
-    sed -n 's/.*\\cite[A-Za-z]*[*]*[[:space:]]*\(\[[^]]*\][[:space:]]*\)*{\([^{}%][^{}%]*\)}.*/\2/p'
-}
+LATEX_CITE_RE='\\cite[A-Za-z]*\*?[[:space:]]*(\[[^]]*\][[:space:]]*)*\{([^{}%]+)\}'
 
 add_comma_separated_keys() {
   local group="$1" key
-  while IFS= read -r key; do
-    [[ -z "$key" ]] && continue
-    KEYS+=("$key")
-  done < <(printf '%s\n' "$group" | awk -F',' '{ for (i=1;i<=NF;i++) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i); if ($i!="") print $i } }')
+  local -a parts=()
+  IFS=',' read -r -a parts <<< "$group"
+  for key in "${parts[@]}"; do
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ -n "$key" ]] && KEYS+=("$key")
+  done
 }
 
 add_raw_keys() {
-  local raw="$1" key
-  while IFS= read -r key; do
-    [[ -z "$key" ]] && continue
-    KEYS+=("$key")
-  done < <(printf '%s\n' "$raw" | awk '{ for (i=1;i<=NF;i++) print $i }')
+  local raw="${1//$'\n'/ }" key
+  local -a parts=()
+  read -r -a parts <<< "$raw"
+  for key in "${parts[@]}"; do
+    [[ -n "$key" ]] && KEYS+=("$key")
+  done
 }
 
 for input in "${INPUTS[@]}"; do
-  latex_group=$(extract_latex_key_group "$input")
-  if [[ -n "$latex_group" ]]; then
-    add_comma_separated_keys "$latex_group"
+  if [[ "$input" =~ $LATEX_CITE_RE ]]; then
+    add_comma_separated_keys "${BASH_REMATCH[2]}"
   else
     add_raw_keys "$input"
   fi
@@ -171,23 +170,138 @@ if [[ ${#KEYS[@]} -eq 0 ]]; then
   exit 2
 fi
 
-resolve_one() {
-  local input="$1"; local bibkey normkey file rel
-  bibkey="$input"
-  if [ -z "$bibkey" ]; then
-    echo "cite2md: could not parse a key from input: $input" >&2
-    return 1
+escape_regex_reply() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//./\\.}"
+  s="${s//+/\\+}"
+  s="${s//\*/\\*}"
+  s="${s//\?/\\?}"
+  s="${s//^/\\^}"
+  s="${s//$/\\$}"
+  s="${s//(/\\(}"
+  s="${s//)/\\)}"
+  s="${s//[/\\[}"
+  s="${s//]/\\]}"
+  s="${s//\{/\\\{}"
+  s="${s//\}/\\\}}"
+  s="${s//|/\\|}"
+  REPLY="$s"
+}
+
+declare -a NORMKEYS=()
+declare -a RESOLVED=()
+for token in "${KEYS[@]}"; do
+  NORMKEYS+=("${token//:/}")
+  RESOLVED+=("")
+done
+
+# Batch filesystem lookup: single fd pass for all keys (or -1 for single key).
+if [[ ${#KEYS[@]} -eq 1 ]]; then
+  if [[ -n "${KEYS[0]}" ]]; then
+    escape_regex_reply "${NORMKEYS[0]}"
+    file=$(env FD_OPTIONS="$FD_OPTIONS_OVERRIDE" fd -1 -a -t f --regex "${REPLY}\\.md$" "$PAPERS_DIR" || true)
+    RESOLVED[0]="$file"
   fi
-  normkey=$(printf '%s' "$bibkey" | tr -d ':')
-  file=$(env FD_OPTIONS="$FD_OPTIONS_OVERRIDE" fd -a -t f --regex "${normkey}\\.md$" "$PAPERS_DIR" | head -n1 || true)
-  if [ -z "$file" ] && [ -f "$INDEX_FILE" ]; then
-    rel=$(jq -r --arg k "$bibkey" 'select(.key==$k) | .path // .filename' "$INDEX_FILE" 2>/dev/null || true)
-    if [ -z "${rel:-}" ] || [ "$rel" = "null" ]; then
-      rel=$(jq -r --arg nk "$normkey" 'select((.key|gsub(":";""))==$nk) | .path // .filename' "$INDEX_FILE" 2>/dev/null || true)
+else
+  pattern=""
+  for i in "${!NORMKEYS[@]}"; do
+    [[ -z "${NORMKEYS[$i]}" ]] && continue
+    escape_regex_reply "${NORMKEYS[$i]}"
+    if [[ -z "$pattern" ]]; then
+      pattern="$REPLY"
+    else
+      pattern="${pattern}|${REPLY}"
     fi
-    if [ -n "${rel:-}" ] && [ "$rel" != "null" ]; then
-      file="$PAPERS_DIR/$rel"
+  done
+  declare -a fd_matches=()
+  if [[ -n "$pattern" ]]; then
+    while IFS= read -r match_path; do
+      [[ -n "$match_path" ]] && fd_matches+=("$match_path")
+    done < <(env FD_OPTIONS="$FD_OPTIONS_OVERRIDE" fd -a -t f --regex "(${pattern})\\.md$" "$PAPERS_DIR" || true)
+  fi
+  for i in "${!NORMKEYS[@]}"; do
+    nk="${NORMKEYS[$i]}"
+    [[ -z "$nk" ]] && continue
+    for match_path in "${fd_matches[@]}"; do
+      if [[ "$match_path" == *"${nk}.md" ]]; then
+        RESOLVED[i]="$match_path"
+        break
+      fi
+    done
+  done
+fi
+
+# Single-pass index fallback for any keys not found by fd.
+declare -a unresolved_indices=()
+for i in "${!KEYS[@]}"; do
+  if [[ -n "${KEYS[$i]}" && -z "${RESOLVED[$i]}" ]]; then
+    unresolved_indices+=("$i")
+  fi
+done
+
+if [[ ${#unresolved_indices[@]} -gt 0 && -f "$INDEX_FILE" ]] && command -v jq >/dev/null 2>&1; then
+  unresolved_keys_nl=""
+  unresolved_nkeys_nl=""
+  for i in "${unresolved_indices[@]}"; do
+    unresolved_keys_nl+="${KEYS[$i]}"$'\n'
+    unresolved_nkeys_nl+="${NORMKEYS[$i]}"$'\n'
+  done
+  declare -a idx_exact_k=()
+  declare -a idx_exact_v=()
+  declare -a idx_norm_k=()
+  declare -a idx_norm_v=()
+  while IFS=$'\t' read -r kind match_key rel_path; do
+    [[ -z "$rel_path" ]] && continue
+    if [[ "$kind" == "E" ]]; then
+      idx_exact_k+=("$match_key")
+      idx_exact_v+=("$rel_path")
+    elif [[ "$kind" == "N" ]]; then
+      idx_norm_k+=("$match_key")
+      idx_norm_v+=("$rel_path")
     fi
+  done < <(jq -r --arg keys "$unresolved_keys_nl" --arg nkeys "$unresolved_nkeys_nl" '
+    (reduce ($keys | split("\n")[] | select(length > 0)) as $x ({}; .[$x] = true)) as $kset |
+    (reduce ($nkeys | split("\n")[] | select(length > 0)) as $x ({}; .[$x] = true)) as $nset |
+    (.path // .filename // "") as $rel |
+    select($rel != "") |
+    (.key // "") as $k |
+    if $kset[$k] then "E\t\($k)\t\($rel)"
+    else
+      ($k | gsub(":"; "")) as $nk |
+      if $nset[$nk] then "N\t\($nk)\t\($rel)" else empty end
+    end
+  ' "$INDEX_FILE" 2>/dev/null || true)
+
+  for i in "${unresolved_indices[@]}"; do
+    bk="${KEYS[$i]}"
+    nk="${NORMKEYS[$i]}"
+    rel=""
+    for j in "${!idx_exact_k[@]}"; do
+      if [[ "${idx_exact_k[$j]}" == "$bk" ]]; then
+        rel="${idx_exact_v[$j]}"
+        break
+      fi
+    done
+    if [[ -z "$rel" ]]; then
+      for j in "${!idx_norm_k[@]}"; do
+        if [[ "${idx_norm_k[$j]}" == "$nk" ]]; then
+          rel="${idx_norm_v[$j]}"
+          break
+        fi
+      done
+    fi
+    if [[ -n "$rel" ]]; then
+      RESOLVED[i]="$PAPERS_DIR/$rel"
+    fi
+  done
+fi
+
+emit_one() {
+  local bibkey="$1" normkey="$2" file="$3"
+  if [ -z "$bibkey" ]; then
+    echo "cite2md: could not parse a key from input: $bibkey" >&2
+    return 1
   fi
   if [ -z "$file" ] || [ ! -f "$file" ]; then
     echo "MISSING cite2md: $bibkey (normalized: $normkey) in $PAPERS_DIR" >&2
@@ -240,8 +354,8 @@ resolve_one() {
 }
 
 rc_overall=0
-for token in "${KEYS[@]}"; do
-  if ! resolve_one "$token"; then
+for i in "${!KEYS[@]}"; do
+  if ! emit_one "${KEYS[$i]}" "${NORMKEYS[$i]}" "${RESOLVED[$i]}"; then
     missing_any=true
   fi
 done

@@ -98,12 +98,14 @@ fi
 
 resolved_any=false
 
+BRACE_KEY_RE='\{([^}]+)\}'
+
 resolve_one() {
   local input="$1"
   local bibkey normkey file
 
-  if [[ "$input" =~ \{[^}]+\} ]]; then
-    bibkey=$(printf '%s\n' "$input" | sed -n 's/.*{\([^}]*\)}.*/\1/p')
+  if [[ "$input" =~ $BRACE_KEY_RE ]]; then
+    bibkey="${BASH_REMATCH[1]}"
   else
     bibkey="$input"
   fi
@@ -118,7 +120,7 @@ resolve_one() {
     return 1
   fi
 
-  normkey=$(printf '%s' "$bibkey" | tr -d ':')
+  normkey="${bibkey//:/}"
   file="$ABSTRACTS_DIR/$bibkey.md"
 
   if [[ ! -f "$file" ]]; then

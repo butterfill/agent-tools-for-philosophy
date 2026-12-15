@@ -110,15 +110,34 @@ fi
 resolved_any=false
 action_failed=false
 
-extract_key() {
+BRACE_KEY_RE='\{([^}]+)\}'
+
+extract_key_reply() {
   local token="$1"
-  local key=""
-  if [[ "$token" =~ \{[^}]+\} ]]; then
-    key=$(printf '%s\n' "$token" | sed -n 's/.*{\([^}]*\)}.*/\1/p')
+  if [[ "$token" =~ $BRACE_KEY_RE ]]; then
+    REPLY="${BASH_REMATCH[1]}"
   else
-    key="$token"
+    REPLY="$token"
   fi
-  printf '%s' "$key"
+}
+
+escape_regex_reply() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//./\\.}"
+  s="${s//+/\\+}"
+  s="${s//\*/\\*}"
+  s="${s//\?/\\?}"
+  s="${s//^/\\^}"
+  s="${s//$/\\$}"
+  s="${s//(/\\(}"
+  s="${s//)/\\)}"
+  s="${s//[/\\[}"
+  s="${s//]/\\]}"
+  s="${s//\{/\\\{}"
+  s="${s//\}/\\\}}"
+  s="${s//|/\\|}"
+  REPLY="$s"
 }
 
 find_pdf_via_fd() {
@@ -127,7 +146,8 @@ find_pdf_via_fd() {
     return 1
   fi
   local path
-  path=$(env FD_OPTIONS="$FD_OPTIONS_OVERRIDE" fd -a -t f --regex "${normkey}\\.pdf$" "$PAPERS_DIR" | head -n1 || true)
+  escape_regex_reply "$normkey"
+  path=$(env FD_OPTIONS="$FD_OPTIONS_OVERRIDE" fd -1 -a -t f --regex "${REPLY}\\.pdf$" "$PAPERS_DIR" || true)
   if [[ -n "$path" && -f "$path" ]]; then
     printf '%s' "$path"
     return 0
@@ -202,17 +222,60 @@ reveal_in_finder() {
   return 1
 }
 
-resolve_one() {
-  local input="$1"
-  local bibkey normkey pdf_path
-  bibkey=$(extract_key "$input")
+declare -a BIBKEYS=()
+declare -a NORMKEYS=()
+declare -a RESOLVED=()
+
+for token in "${INPUTS[@]}"; do
+  extract_key_reply "$token"
+  BIBKEYS+=("$REPLY")
+  NORMKEYS+=("${REPLY//:/}")
+  RESOLVED+=("")
+done
+
+# Batch fd pass when multiple keys are requested; single-key uses fd -1.
+if command -v fd >/dev/null 2>&1; then
+  if [[ ${#BIBKEYS[@]} -eq 1 ]]; then
+    if [[ -n "${NORMKEYS[0]}" ]]; then
+      RESOLVED[0]=$(find_pdf_via_fd "${NORMKEYS[0]}") || true
+    fi
+  else
+    pattern=""
+    for i in "${!NORMKEYS[@]}"; do
+      [[ -z "${NORMKEYS[$i]}" ]] && continue
+      escape_regex_reply "${NORMKEYS[$i]}"
+      if [[ -z "$pattern" ]]; then
+        pattern="$REPLY"
+      else
+        pattern="${pattern}|${REPLY}"
+      fi
+    done
+    declare -a fd_matches=()
+    if [[ -n "$pattern" ]]; then
+      while IFS= read -r match_path; do
+        [[ -n "$match_path" ]] && fd_matches+=("$match_path")
+      done < <(env FD_OPTIONS="$FD_OPTIONS_OVERRIDE" fd -a -t f --regex "(${pattern})\\.pdf$" "$PAPERS_DIR" || true)
+    fi
+    for i in "${!NORMKEYS[@]}"; do
+      nk="${NORMKEYS[$i]}"
+      [[ -z "$nk" ]] && continue
+      for match_path in "${fd_matches[@]}"; do
+        if [[ "$match_path" == *"${nk}.pdf" && -f "$match_path" ]]; then
+          RESOLVED[i]="$match_path"
+          break
+        fi
+      done
+    done
+  fi
+fi
+
+emit_one() {
+  local input="$1" bibkey="$2" normkey="$3" pdf_path="$4"
   if [[ -z "$bibkey" ]]; then
     echo "cite2pdf: could not parse a key from input: $input" >&2
     return 1
   fi
-  normkey=$(printf '%s' "$bibkey" | tr -d ':')
 
-  pdf_path=$(find_pdf_via_fd "$normkey") || true
   if [[ -z "$pdf_path" ]]; then
     pdf_path=$(fallback_via_cite2md "$bibkey") || true
   fi
@@ -241,8 +304,8 @@ resolve_one() {
 }
 
 rc=1
-for token in "${INPUTS[@]}"; do
-  if resolve_one "$token"; then
+for i in "${!INPUTS[@]}"; do
+  if emit_one "${INPUTS[$i]}" "${BIBKEYS[$i]}" "${NORMKEYS[$i]}" "${RESOLVED[$i]}"; then
     resolved_any=true
   fi
 done
