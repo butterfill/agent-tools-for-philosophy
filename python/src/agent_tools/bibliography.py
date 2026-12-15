@@ -8,20 +8,35 @@ from typing import Any, Iterable
 CslEntry = dict[str, Any]
 
 
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_RAPIDFUZZ_MODULES: tuple[Any, Any] | None = None
+
+
+def _get_rapidfuzz() -> tuple[Any, Any]:
+    global _RAPIDFUZZ_MODULES
+    if _RAPIDFUZZ_MODULES is None:
+        from rapidfuzz import fuzz, process
+
+        _RAPIDFUZZ_MODULES = (fuzz, process)
+    return _RAPIDFUZZ_MODULES
+
+
 def normalize_search_text(value: Any) -> str:
     text = unicodedata.normalize("NFKD", str(value or ""))
     text = text.encode("ascii", "ignore").decode("ascii").lower()
-    text = re.sub(r"[^a-z0-9]+", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
+    return _NON_ALNUM_RE.sub(" ", text).strip()
 
 
 def compact_search_text(value: Any) -> str:
-    return re.sub(r"[^a-z0-9]+", "", normalize_search_text(value))
+    return normalize_search_text(value).replace(" ", "")
+
+
+def _tokens_from_norm(normalized: str) -> list[str]:
+    return normalized.split() if normalized else []
 
 
 def _tokens(value: Any) -> list[str]:
-    normalized = normalize_search_text(value)
-    return normalized.split() if normalized else []
+    return _tokens_from_norm(normalize_search_text(value))
 
 
 def _token_matches(token: str, field_tokens: list[str]) -> bool:
@@ -29,7 +44,7 @@ def _token_matches(token: str, field_tokens: list[str]) -> bool:
 
 
 def _plausible_token_matches(token: str, field_tokens: list[str]) -> bool:
-    from rapidfuzz import fuzz
+    fuzz, _ = _get_rapidfuzz()
 
     return any(
         candidate == token
@@ -49,42 +64,69 @@ class SearchHit:
 class BibliographyIndex:
     """Pure in-memory bibliography ranker; source/file policy lives elsewhere."""
 
-    def __init__(self, entries: Iterable[CslEntry]):
+    def __init__(
+        self,
+        entries: Iterable[CslEntry],
+        *,
+        _prebuilt_records: list[dict[str, Any]] | None = None,
+    ):
+        if _prebuilt_records is not None:
+            self._search_records = _prebuilt_records
+            self.entries = [record["entry"] for record in _prebuilt_records]
+            self._search_corpus = [record["full"] for record in _prebuilt_records]
+            return
         self.entries = list(entries)
-        self._search_corpus: list[str] = []
-        self._search_records: list[dict[str, Any]] = []
-        for entry in self.entries:
-            year = self._get_year(entry)
-            authors = self._get_authors(entry)
-            title = str(entry.get("title") or "")
-            key = str(entry.get("id") or entry.get("citation-key") or "")
-            full = " ".join([year, authors, title, key])
-            self._search_corpus.append(full)
-            self._search_records.append(
-                {
-                    "entry": entry,
-                    "key": key,
-                    "key_norm": normalize_search_text(key),
-                    "key_compact": compact_search_text(key),
-                    "key_tokens": _tokens(key),
-                    "authors": authors,
-                    "authors_norm": normalize_search_text(authors),
-                    "authors_tokens": _tokens(authors),
-                    "title": title,
-                    "title_norm": normalize_search_text(title),
-                    "title_tokens": _tokens(title),
-                    "year": year,
-                    "year_norm": normalize_search_text(year),
-                    "year_tokens": _tokens(year),
-                    "full": full,
-                    "full_norm": normalize_search_text(full),
-                    "full_tokens": _tokens(full),
-                }
-            )
+        self._search_records = [self.build_search_record(entry) for entry in self.entries]
+        self._search_corpus = [record["full"] for record in self._search_records]
+
+    @classmethod
+    def build_search_record(cls, entry: CslEntry) -> dict[str, Any]:
+        year = cls._get_year(entry)
+        authors = cls._get_authors(entry)
+        title = str(entry.get("title") or "")
+        key = str(entry.get("id") or entry.get("citation-key") or "")
+        full = " ".join([year, authors, title, key])
+
+        key_norm = normalize_search_text(key)
+        authors_norm = normalize_search_text(authors)
+        title_norm = normalize_search_text(title)
+        year_norm = normalize_search_text(year)
+
+        key_tokens = _tokens_from_norm(key_norm)
+        authors_tokens = _tokens_from_norm(authors_norm)
+        title_tokens = _tokens_from_norm(title_norm)
+        year_tokens = _tokens_from_norm(year_norm)
+
+        full_norm = " ".join(p for p in (year_norm, authors_norm, title_norm, key_norm) if p)
+        full_tokens = year_tokens + authors_tokens + title_tokens + key_tokens
+
+        return {
+            "entry": entry,
+            "key": key,
+            "key_norm": key_norm,
+            "key_compact": key_norm.replace(" ", ""),
+            "key_tokens": key_tokens,
+            "authors": authors,
+            "authors_norm": authors_norm,
+            "authors_tokens": authors_tokens,
+            "title": title,
+            "title_norm": title_norm,
+            "title_tokens": title_tokens,
+            "year": year,
+            "year_norm": year_norm,
+            "year_tokens": year_tokens,
+            "full": full,
+            "full_norm": full_norm,
+            "full_tokens": full_tokens,
+        }
 
     @classmethod
     def from_entries(cls, entries: Iterable[CslEntry]) -> "BibliographyIndex":
         return cls(entries)
+
+    @classmethod
+    def from_search_records(cls, records: list[dict[str, Any]]) -> "BibliographyIndex":
+        return cls((), _prebuilt_records=records)
 
     def __len__(self) -> int:
         return len(self.entries)
@@ -166,15 +208,17 @@ class BibliographyIndex:
 
     @staticmethod
     def _query_info(query: str) -> dict[str, Any]:
+        raw = str(query or "")
+        norm = normalize_search_text(raw)
         return {
-            "raw": str(query or ""),
-            "norm": normalize_search_text(query),
-            "compact": compact_search_text(query),
-            "tokens": _tokens(query),
+            "raw": raw,
+            "norm": norm,
+            "compact": norm.replace(" ", ""),
+            "tokens": _tokens_from_norm(norm),
         }
 
     def _candidate_indexes(self, query: dict[str, Any], limit: int) -> set[int]:
-        from rapidfuzz import fuzz, process
+        fuzz, process = _get_rapidfuzz()
 
         candidate_limit = min(len(self.entries), max(limit * 10, 200))
         candidates = {
@@ -216,7 +260,7 @@ class BibliographyIndex:
 
     @staticmethod
     def _score_record(query: dict[str, Any], record: dict[str, Any]) -> float:
-        from rapidfuzz import fuzz
+        fuzz, _ = _get_rapidfuzz()
 
         query_norm = query["norm"]
         query_compact = query["compact"]

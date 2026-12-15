@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import json
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -54,22 +55,56 @@ class _SourceSnapshot:
     entries: tuple[_SourceEntry, ...] = ()
 
 
+_CITATION_KEY_RE = re.compile(r"^[^\s:]+:?\d{4}_\S+$")
+_DOI_PREFIX_RE = re.compile(r"^doi\s*:\s*", flags=re.IGNORECASE)
+_DOI_URL_RE = re.compile(r"^https?://(?:dx\.)?doi\.org/", flags=re.IGNORECASE)
+
+
 @dataclass(frozen=True, slots=True)
 class _CatalogSnapshot:
-    primary: BibliographyIndex
-    ordinary: BibliographyIndex
-    all: BibliographyIndex
-    secondary: BibliographyIndex
+    primary_records: tuple[ReferenceRecord, ...]
+    ordinary_records: tuple[ReferenceRecord, ...]
+    all_records: tuple[ReferenceRecord, ...]
+    secondary_records: tuple[ReferenceRecord, ...]
     primary_keys: frozenset[str]
     records: dict[str, ReferenceRecord]
     folded_keys: dict[str, str | None]
     compact_keys: dict[str, str | None]
     dois: dict[str, tuple[str, ...]]
     ordered_keys: tuple[str, ...]
+    _search_records_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
+    _indexes_cache: dict[str, BibliographyIndex] = field(default_factory=dict)
+
+    def records_for_scope(self, scope: str) -> tuple[ReferenceRecord, ...]:
+        if scope == "primary":
+            return self.primary_records
+        if scope == "ordinary":
+            return self.ordinary_records
+        if scope == "all":
+            return self.all_records
+        if scope == "secondary":
+            return self.secondary_records
+        raise ValueError(f"Unsupported reference scope: {scope}")
+
+    def get_index(self, scope: str) -> BibliographyIndex:
+        cached = self._indexes_cache.get(scope)
+        if cached is not None:
+            return cached
+        scope_records = self.records_for_scope(scope)
+        search_records: list[dict[str, Any]] = []
+        for record in scope_records:
+            sr = self._search_records_cache.get(record.key)
+            if sr is None:
+                sr = BibliographyIndex.build_search_record(record.entry)
+                self._search_records_cache[record.key] = sr
+            search_records.append(sr)
+        index = BibliographyIndex.from_search_records(search_records)
+        self._indexes_cache[scope] = index
+        return index
 
 
 def looks_like_citation_key(query: str) -> bool:
-    return re.match(r"^[^\s:]+:?\d{4}_\S+$", query) is not None
+    return _CITATION_KEY_RE.match(query) is not None
 
 
 def parse_references(raw: str) -> tuple[_SourceEntry, ...]:
@@ -122,8 +157,6 @@ def is_recent(entry: CslEntry, now_ms: float, days: float) -> bool:
     if year < 1000 or not 1 <= month <= 12 or not 1 <= day <= 31:
         return False
     try:
-        from datetime import datetime, timezone
-
         stamp = datetime(year, month, day, tzinfo=timezone.utc).timestamp() * 1000
     except ValueError:
         return False
@@ -133,8 +166,8 @@ def is_recent(entry: CslEntry, now_ms: float, days: float) -> bool:
 
 def normalize_doi(value: Any) -> str:
     text = str(value or "").strip()
-    text = re.sub(r"^doi\s*:\s*", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", text, flags=re.IGNORECASE)
+    text = _DOI_PREFIX_RE.sub("", text)
+    text = _DOI_URL_RE.sub("", text)
     return text.strip().casefold()
 
 
@@ -192,7 +225,7 @@ class ReferenceCatalog:
 
     def __len__(self) -> int:
         self._ensure_fresh()
-        return len(self._snapshot.primary)
+        return len(self._snapshot.primary_keys)
 
     def keys(self) -> list[str]:
         self._ensure_fresh()
@@ -275,6 +308,29 @@ class ReferenceCatalog:
         scope: ReferenceScope = "auto",
     ) -> list[ReferenceSearchHit]:
         self._ensure_fresh()
+        if scope not in {"auto", "primary", "all", "secondary"}:
+            raise ValueError(f"Unsupported reference scope: {scope}")
+        if limit <= 0:
+            return []
+        if not query:
+            resolved_scope = (
+                ("ordinary" if self._snapshot.primary_keys else "all")
+                if scope == "auto"
+                else scope
+            )
+            return [
+                ReferenceSearchHit(
+                    key=record.key,
+                    entry=record.entry,
+                    raw_entry=record.raw_entry,
+                    score=0.0,
+                    match_basis=(),
+                    in_primary=record.in_primary,
+                    in_secondary=record.in_secondary,
+                    secondary_only=record.in_secondary and not record.in_primary,
+                )
+                for record in self._snapshot.records_for_scope(resolved_scope)[:limit]
+            ]
         index = self._select_index(query, scope)
         return [self._enrich_hit(hit) for hit in index.search_hits(query, limit)]
 
@@ -326,16 +382,16 @@ class ReferenceCatalog:
 
     def _select_index(self, query: str, scope: ReferenceScope) -> BibliographyIndex:
         if scope == "primary":
-            return self._snapshot.primary
+            return self._snapshot.get_index("primary")
         if scope == "all":
-            return self._snapshot.all
+            return self._snapshot.get_index("all")
         if scope == "secondary":
-            return self._snapshot.secondary
+            return self._snapshot.get_index("secondary")
         if scope != "auto":
             raise ValueError(f"Unsupported reference scope: {scope}")
-        if looks_like_citation_key(query) or not self._snapshot.primary.has_plausible_match(query):
-            return self._snapshot.all
-        return self._snapshot.ordinary
+        if looks_like_citation_key(query) or not self._snapshot.get_index("primary").has_plausible_match(query):
+            return self._snapshot.get_index("all")
+        return self._snapshot.get_index("ordinary")
 
     def _enrich_hit(self, hit: SearchHit) -> ReferenceSearchHit:
         key = str(hit.entry.get("citation-key") or hit.entry.get("id") or "")
@@ -400,10 +456,10 @@ class ReferenceCatalog:
         dois = {doi: tuple(keys) for doi, keys in doi_lists.items()}
 
         return _CatalogSnapshot(
-            primary=BibliographyIndex.from_entries(item.entry for item in primary),
-            ordinary=BibliographyIndex.from_entries(record.entry for record in ordinary_records),
-            all=BibliographyIndex.from_entries(record.entry for record in all_records),
-            secondary=BibliographyIndex.from_entries(record.entry for record in secondary_records),
+            primary_records=tuple(primary_records),
+            ordinary_records=tuple(ordinary_records),
+            all_records=tuple(all_records),
+            secondary_records=tuple(secondary_records),
             primary_keys=primary_keys,
             records=records,
             folded_keys=folded_keys,

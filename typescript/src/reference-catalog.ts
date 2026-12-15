@@ -1,7 +1,7 @@
 import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { BibliographyIndex, compactSearchText, type CslEntry, type SearchHit } from './bibliography';
+import { BibliographyIndex, compactSearchText, type BaseSearchRecord, type CslEntry, type SearchHit } from './bibliography';
 
 export type ReferenceScope = 'auto' | 'primary' | 'all' | 'secondary';
 
@@ -35,11 +35,11 @@ export interface CatalogOptions {
 
 interface SourceEntry { key: string; rawEntry: CslEntry; entry: CslEntry; }
 interface SourceSnapshot { signature: string; raw: string; entries: SourceEntry[]; }
+type ConcreteScope = 'primary' | 'ordinary' | 'all' | 'secondary';
 interface CatalogSnapshot {
-  primary: BibliographyIndex;
-  ordinary: BibliographyIndex;
-  all: BibliographyIndex;
-  secondary: BibliographyIndex;
+  scopeRecords: Record<ConcreteScope, ReferenceRecord[]>;
+  indexesCache: Partial<Record<ConcreteScope, BibliographyIndex>>;
+  searchRecordsCache: Map<string, BaseSearchRecord>;
   primaryKeys: Set<string>;
   records: Map<string, ReferenceRecord>;
   foldedKeys: Map<string, string | null>;
@@ -112,7 +112,7 @@ export class ReferenceCatalog {
   get revision(): number { return this.revisionValue; }
   /** True when a usable primary snapshot exists, including a retained last-good snapshot. */
   get ready(): boolean { return Boolean(this.sources[0].signature); }
-  get length(): number { return this.snapshot.primary.length; }
+  get length(): number { return this.snapshot.primaryKeys.size; }
   get primaryPath(): string { return this.paths[0]; }
   get secondaryPath(): string { return this.paths[1]; }
   get recentDays(): number { return this.recentDaysValue; }
@@ -146,17 +146,51 @@ export class ReferenceCatalog {
   }
 
   searchHits(query: string, limit = 20, scope: ReferenceScope = 'auto'): ReferenceSearchHit[] {
+    if (limit <= 0) return [];
+    if (!query) {
+      const resolvedScope: ConcreteScope = scope === 'auto'
+        ? (this.snapshot.primaryKeys.size > 0 ? 'ordinary' : 'all')
+        : scope;
+      return this.snapshot.scopeRecords[resolvedScope].slice(0, limit).map(record => ({
+        key: record.key,
+        entry: record.entry,
+        rawEntry: record.rawEntry,
+        score: 0,
+        matchBasis: [],
+        inPrimary: record.inPrimary,
+        inSecondary: record.inSecondary,
+        secondaryOnly: record.inSecondary && !record.inPrimary,
+      }));
+    }
     const index = this.selectIndex(query, scope);
     return index.searchHits(query, limit).map(hit => this.enrichHit(hit));
+  }
+
+  private getIndex(snapshot: CatalogSnapshot, scope: ConcreteScope): BibliographyIndex {
+    const cached = snapshot.indexesCache[scope];
+    if (cached) return cached;
+    const baseRecords = snapshot.scopeRecords[scope].map(record => {
+      let base = snapshot.searchRecordsCache.get(record.key);
+      if (!base) {
+        base = BibliographyIndex.buildBaseRecord(record.entry);
+        snapshot.searchRecordsCache.set(record.key, base);
+      }
+      return base;
+    });
+    const index = BibliographyIndex.fromBaseRecords(baseRecords);
+    snapshot.indexesCache[scope] = index;
+    return index;
   }
 
   private selectIndex(query: string, scope: ReferenceScope): BibliographyIndex {
     const snapshot = this.snapshot;
     switch (scope) {
-      case 'primary': return snapshot.primary;
-      case 'all': return snapshot.all;
-      case 'secondary': return snapshot.secondary;
-      case 'auto': return looksLikeCitationKey(query) || !snapshot.primary.hasPlausibleMatch(query) ? snapshot.all : snapshot.ordinary;
+      case 'primary': return this.getIndex(snapshot, 'primary');
+      case 'all': return this.getIndex(snapshot, 'all');
+      case 'secondary': return this.getIndex(snapshot, 'secondary');
+      case 'auto': return looksLikeCitationKey(query) || !this.getIndex(snapshot, 'primary').hasPlausibleMatch(query)
+        ? this.getIndex(snapshot, 'all')
+        : this.getIndex(snapshot, 'ordinary');
     }
   }
 
@@ -233,8 +267,9 @@ export class ReferenceCatalog {
     const only = secondary.filter(item => !primaryKeys.has(item.key));
     const now = this.options.now?.() ?? Date.now();
     const canonical = (item: SourceEntry) => records.get(item.key)!;
-    const ordinaryRecords = [...primary.map(canonical), ...only.filter(item => isRecent(item.rawEntry, now, this.recentDaysValue)).map(canonical)];
-    const allRecords = [...primary.map(canonical), ...only.map(canonical)];
+    const primaryRecords = primary.map(canonical);
+    const ordinaryRecords = [...primaryRecords, ...only.filter(item => isRecent(item.rawEntry, now, this.recentDaysValue)).map(canonical)];
+    const allRecords = [...primaryRecords, ...only.map(canonical)];
     const secondaryRecords = secondary.map(canonical);
     const foldedKeys = new Map<string, string | null>(); const compactKeys = new Map<string, string | null>(); const dois = new Map<string, string[]>();
     for (const record of allRecords) {
@@ -243,10 +278,14 @@ export class ReferenceCatalog {
       const doi = normalizeDoi(record.rawEntry.DOI || record.rawEntry.doi); if (doi) addMultiLookup(dois, doi, record.key);
     }
     return {
-      primary: BibliographyIndex.fromEntries(primary.map(item => item.entry)),
-      ordinary: BibliographyIndex.fromEntries(ordinaryRecords.map(record => record.entry)),
-      all: BibliographyIndex.fromEntries(allRecords.map(record => record.entry)),
-      secondary: BibliographyIndex.fromEntries(secondaryRecords.map(record => record.entry)),
+      scopeRecords: {
+        primary: primaryRecords,
+        ordinary: ordinaryRecords,
+        all: allRecords,
+        secondary: secondaryRecords,
+      },
+      indexesCache: {},
+      searchRecordsCache: new Map<string, BaseSearchRecord>(),
       primaryKeys, records, foldedKeys, compactKeys, dois, orderedKeys: allRecords.map(record => record.key),
     };
   }
