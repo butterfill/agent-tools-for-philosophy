@@ -94,4 +94,13 @@ non_numeric_start_line_rejected_ok() {
 
 it "rejects non-numeric rg line parsing and still resolves entry" non_numeric_start_line_rejected_ok
 
+_large_bibliography() {
+  local bib="$1/large.bib" out
+  printf '@book{axb,}\n@book{ab,}\n@book{a.b,}\n' > "$bib"
+  awk 'BEGIN { for (i=0; i<100000; i++) print "@book{other" i ",}" }' >> "$bib"
+  out=$(BIB_FILE="$bib" "$TOOL" 'a.b') || return 1
+  [[ "$out" == '@book{a.b,}' ]]
+}
+it_in_tmpdir "returns a literal exact hit before a large unread tail with status zero" _large_bibliography
+
 complete_suite

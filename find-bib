@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import os
 import re
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+_WHITESPACE_RE = re.compile(r"\s+")
+_YEAR_RE = re.compile(r"(?:19|20)\d{2}")
+_BIB_ENTRY_START_RE = re.compile(r"^\s*@[A-Za-z]+\{([^,]+),")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 HELP_TEXT_DIR = SCRIPT_DIR / "help-text"
@@ -64,7 +68,7 @@ def _bootstrap_agent_tools() -> None:
 
 def _normalize(value: Any) -> str:
     text = str(value or "").replace("{", "").replace("}", "").casefold()
-    return re.sub(r"\s+", " ", text).strip()
+    return _WHITESPACE_RE.sub(" ", text).strip()
 
 
 def _name_text(value: Any) -> str:
@@ -77,7 +81,8 @@ def _name_text(value: Any) -> str:
 def _authors_text(entry: dict[str, Any]) -> str:
     authors = entry.get("author")
     if isinstance(authors, list):
-        return "; ".join(_name_text(author) for author in authors if _name_text(author))
+        names = (_name_text(author) for author in authors)
+        return "; ".join(name for name in names if name)
     if authors is not None:
         return str(authors)
     return str(entry.get("authors") or "")
@@ -91,31 +96,43 @@ def _year_text(entry: dict[str, Any]) -> str:
             return str(parts[0][0])
         literal = issued.get("literal")
         if literal is not None:
-            match = re.search(r"(?:19|20)\d{2}", str(literal))
+            match = _YEAR_RE.search(str(literal))
             if match:
                 return match.group(0)
     if issued is not None:
-        match = re.search(r"(?:19|20)\d{2}", str(issued))
+        match = _YEAR_RE.search(str(issued))
         if match:
             return match.group(0)
     return ""
 
 
-def _match_any(haystack: Any, needles: list[str]) -> bool:
-    if not needles:
-        return True
+def _match_any_normalized(haystack: Any, normalized_needles: list[str]) -> bool:
     normalized = _normalize(haystack)
-    return any(_normalize(needle) in normalized for needle in needles)
+    return any(needle in normalized for needle in normalized_needles)
 
 
-def _matches(entry: dict[str, Any], filters: dict[str, list[str]]) -> bool:
-    return (
-        _match_any(_authors_text(entry), filters["author"])
-        and _match_any(_year_text(entry), filters["year"])
-        and _match_any(entry.get("DOI") or entry.get("doi") or "", filters["doi"])
-        and _match_any(entry.get("title") or "", filters["title"])
-        and _match_any(entry.get("abstract") or "", filters["abstract"])
-    )
+def _matches(entry: dict[str, Any], normalized_filters: dict[str, list[str]]) -> bool:
+    if normalized_filters["author"] and not _match_any_normalized(
+        _authors_text(entry), normalized_filters["author"]
+    ):
+        return False
+    if normalized_filters["year"] and not _match_any_normalized(
+        _year_text(entry), normalized_filters["year"]
+    ):
+        return False
+    if normalized_filters["doi"] and not _match_any_normalized(
+        entry.get("DOI") or entry.get("doi") or "", normalized_filters["doi"]
+    ):
+        return False
+    if normalized_filters["title"] and not _match_any_normalized(
+        entry.get("title") or "", normalized_filters["title"]
+    ):
+        return False
+    if normalized_filters["abstract"] and not _match_any_normalized(
+        entry.get("abstract") or "", normalized_filters["abstract"]
+    ):
+        return False
+    return True
 
 
 def _parse_args(argv: list[str]) -> tuple[dict[str, list[str]], bool]:
@@ -165,23 +182,90 @@ def _key_of(entry: dict[str, Any]) -> str:
     return str(value or "").strip()
 
 
+def _extract_bib_entries(
+    bib_file: Path, keys: list[str]
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Single-pass extraction of matching BibTeX entries (exact and colon-normalized)."""
+    wanted_exact = set(keys)
+    wanted_norm = {key.replace(":", "") for key in keys}
+    exact_matches: dict[str, str] = {}
+    norm_matches: dict[str, str] = {}
+
+    with bib_file.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            match = _BIB_ENTRY_START_RE.match(line)
+            if match is None:
+                continue
+            key = match.group(1)
+            norm = key.replace(":", "")
+            need_exact = key in wanted_exact and key not in exact_matches
+            need_norm = norm in wanted_norm and norm not in norm_matches
+            if not (need_exact or need_norm):
+                continue
+
+            lines = [line]
+            depth = line.count("{") - line.count("}")
+            while depth > 0 and (line := next(fh, "")):
+                lines.append(line)
+                depth += line.count("{") - line.count("}")
+            text = "".join(lines)
+            if need_exact:
+                exact_matches[key] = text
+            if need_norm:
+                norm_matches[norm] = text
+            if len(exact_matches) == len(wanted_exact):
+                break
+
+    return exact_matches, norm_matches
+
+
 def _emit_cat(entries: list[dict[str, Any]]) -> int:
     cite2bib = shutil.which("cite2bib")
     if cite2bib is None:
         print("find-bib: cite2bib not found for --cat", file=sys.stderr)
         return 2
 
+    keys = [key for key in (_key_of(entry) for entry in entries) if key]
+    if not keys:
+        return 1
+
+    # Respect a custom resolver on PATH. Only batch the bundled implementation.
+    if Path(cite2bib).resolve() != SCRIPT_DIR / "cite2bib":
+        import subprocess
+
+        statuses = [subprocess.run([cite2bib, key], check=False).returncode for key in keys]
+        return int(any(statuses))
+
+    bib_file = Path(os.environ.get("BIB_FILE") or (Path.home() / "endnote" / "phd_biblio.bib"))
+    if not bib_file.is_file():
+        for _ in keys:
+            print(f"BibTeX file not found: {bib_file}", file=sys.stderr)
+        return 1
+
+    exact_matches, norm_matches = _extract_bib_entries(bib_file, keys)
+
     emitted = False
     failed = False
-    for entry in entries:
-        key = _key_of(entry)
-        if not key:
-            continue
-        result = subprocess.run([cite2bib, key], check=False)
-        if result.returncode == 0:
+    missing_keys: list[str] = []
+    for key in keys:
+        normkey = key.replace(":", "")
+        text = exact_matches.get(key)
+        if text is None:
+            text = norm_matches.get(normkey)
+        if text is not None:
+            sys.stdout.write(text)
+            if not text.endswith("\n"):
+                sys.stdout.write("\n")
             emitted = True
         else:
+            print(f"MISSING cite2bib: {key} (normalized: {normkey}) in {bib_file}", file=sys.stderr)
+            missing_keys.append(key)
             failed = True
+
+    if missing_keys:
+        with open("missing-keys.txt", "a", encoding="utf-8") as fh:
+            for key in missing_keys:
+                fh.write(f"{key}\n")
 
     if failed:
         return 1
@@ -195,13 +279,21 @@ def main(argv: list[str]) -> int:
 
     try:
         filters, cat_mode = _parse_args(argv)
-        entries = [entry for entry in _catalog_entries() if _matches(entry, filters)]
+        normalized_filters = {
+            field: [_normalize(needle) for needle in needles]
+            for field, needles in filters.items()
+        }
+        entries = [entry for entry in _catalog_entries() if _matches(entry, normalized_filters)]
     except UsageError as exc:
         print(f"find-bib: {exc}", file=sys.stderr)
         return 2
 
     if cat_mode:
-        return _emit_cat(entries)
+        try:
+            return _emit_cat(entries)
+        except OSError as exc:
+            print(f"find-bib: {exc}", file=sys.stderr)
+            return 1
 
     keys = [key for key in (_key_of(entry) for entry in entries) if key]
     if not keys:

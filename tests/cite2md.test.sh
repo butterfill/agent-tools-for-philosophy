@@ -201,4 +201,24 @@ _real_batch_shape_is_not_one_combined_key() {
 
 it "handles the real multi-key batch shape as independent keys" real_batch_shape_is_not_one_combined_key
 
+_batch_case() {
+  local papers="$1" out
+  touch "$papers/Alpha.md" "$papers/Beta.md"
+  out=$(PAPERS_DIR="$papers" "$TOOL" alpha Beta) || return 1
+  [[ "${out%%$'\n'*}" -ef "$papers/Alpha.md" && "${out#*$'\n'}" -ef "$papers/Beta.md" ]]
+}
+it_in_tmpdir "applies fd smart case independently to each key" _batch_case
+
+_index_aliases() {
+  local papers="$1" out
+  touch "$papers/first.md" "$papers/second.md"
+  cat > "$papers/bibtex-index.jsonl" <<'JSON'
+{"key":"a:bc","path":"first.md"}
+{"key":"ab:c","filename":"second.md"}
+JSON
+  out=$(PAPERS_DIR="$papers" "$TOOL" ab:c abc a:bc) || return 1
+  [[ "$out" == "$papers/second.md"$'\n'"$papers/first.md"$'\n'"$papers/first.md" ]]
+}
+it_in_tmpdir "uses an index row for both exact and normalized lookups in request order" _index_aliases
+
 complete_suite

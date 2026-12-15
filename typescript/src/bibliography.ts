@@ -16,8 +16,7 @@ export interface SearchHit {
   matchBasis: string[];
 }
 
-interface SearchRecord {
-  index: number;
+export interface BaseSearchRecord {
   obj: CslEntry;
   key: string;
   keyNorm: string;
@@ -35,6 +34,10 @@ interface SearchRecord {
   full: string;
   fullNorm: string;
   fullTokens: string[];
+}
+
+interface SearchRecord extends BaseSearchRecord {
+  index: number;
 }
 
 interface QueryInfo {
@@ -55,13 +58,55 @@ export class BibliographyIndex {
   public readonly entries: CslEntry[];
   private readonly searchIndex: SearchRecord[];
 
-  private constructor(entries: readonly CslEntry[]) {
-    this.entries = entries.slice();
-    this.searchIndex = this.entries.map((entry, index) => this.buildSearchRecord(entry, index));
+  private constructor(entries: readonly CslEntry[], prebuiltRecords?: readonly BaseSearchRecord[]) {
+    if (prebuiltRecords) {
+      this.entries = prebuiltRecords.map(record => record.obj);
+      this.searchIndex = prebuiltRecords.map((record, index) => ({ ...record, index }));
+    } else {
+      this.entries = entries.slice();
+      this.searchIndex = this.entries.map((entry, index) => ({
+        ...BibliographyIndex.buildBaseRecord(entry),
+        index,
+      }));
+    }
   }
 
   static fromEntries(entries: readonly CslEntry[]): BibliographyIndex {
     return new BibliographyIndex(entries);
+  }
+
+  static fromBaseRecords(records: readonly BaseSearchRecord[]): BibliographyIndex {
+    return new BibliographyIndex([], records);
+  }
+
+  static buildBaseRecord(e: CslEntry): BaseSearchRecord {
+    const year = BibliographyIndex.getYear(e);
+    const authors = BibliographyIndex.getAuthors(e);
+    const title = String(e.title || '');
+    const key = String(e.id || e['citation-key'] || '');
+    const full = `${year} ${authors} ${title} ${key}`;
+
+    const keyNorm = normalize(key);
+    const authorsNorm = normalize(authors);
+    const titleNorm = normalize(title);
+    const yearNorm = normalize(year);
+
+    const keyTokens = tokensFromNorm(keyNorm);
+    const authorsTokens = tokensFromNorm(authorsNorm);
+    const titleTokens = tokensFromNorm(titleNorm);
+    const yearTokens = tokensFromNorm(yearNorm);
+
+    const fullNorm = [yearNorm, authorsNorm, titleNorm, keyNorm].filter(Boolean).join(' ');
+    const fullTokens = [...yearTokens, ...authorsTokens, ...titleTokens, ...keyTokens];
+
+    return {
+      obj: e, key,
+      keyNorm, keyCompact: keyNorm.replace(/ /g, ''), keyTokens,
+      authors, authorsNorm, authorsTokens,
+      title, titleNorm, titleTokens,
+      year, yearNorm, yearTokens,
+      full, fullNorm, fullTokens,
+    };
   }
 
   get length(): number {
@@ -113,28 +158,12 @@ export class BibliographyIndex {
       .map(result => ({ entry: result.record.obj, score: result.score, matchBasis: result.matchBasis }));
   }
 
-  private buildSearchRecord(e: CslEntry, index: number): SearchRecord {
-    const year = this.getYear(e);
-    const authors = this.getAuthors(e);
-    const title = String(e.title || '');
-    const key = String(e.id || e['citation-key'] || '');
-    const full = `${year} ${authors} ${title} ${key}`;
-    return {
-      index, obj: e, key,
-      keyNorm: normalize(key), keyCompact: compact(key), keyTokens: tokens(key),
-      authors, authorsNorm: normalize(authors), authorsTokens: tokens(authors),
-      title, titleNorm: normalize(title), titleTokens: tokens(title),
-      year, yearNorm: normalize(year), yearTokens: tokens(year),
-      full, fullNorm: normalize(full), fullTokens: tokens(full),
-    };
-  }
-
-  private getAuthors(e: CslEntry): string {
+  private static getAuthors(e: CslEntry): string {
     if (!Array.isArray(e.author)) return '';
     return e.author.map(author => author?.family || '').join(' ');
   }
 
-  private getYear(e: CslEntry): string {
+  private static getYear(e: CslEntry): string {
     try {
       const parts = e.issued?.['date-parts'];
       if (parts && Array.isArray(parts) && parts.length > 0) {
@@ -148,7 +177,9 @@ export class BibliographyIndex {
   }
 
   private getQueryInfo(query: string): QueryInfo {
-    return { raw: String(query || ''), norm: normalize(query), compact: compact(query), tokens: tokens(query) };
+    const raw = String(query || '');
+    const norm = normalize(raw);
+    return { raw, norm, compact: norm.replace(/ /g, ''), tokens: tokensFromNorm(norm) };
   }
 
   private candidateIndexes(query: QueryInfo, limit: number): Set<number> {
@@ -225,17 +256,16 @@ export function normalizeSearchText(value: unknown): string {
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
-    .replace(/\s+/g, ' ')
     .trim();
 }
 
 export function compactSearchText(value: unknown): string {
-  return normalizeSearchText(value).replace(/[^a-z0-9]+/g, '');
+  return normalizeSearchText(value).replace(/ /g, '');
 }
 
 function normalize(value: unknown): string { return normalizeSearchText(value); }
-function compact(value: unknown): string { return compactSearchText(value); }
-function tokens(value: unknown): string[] { const normalized = normalize(value); return normalized ? normalized.split(' ') : []; }
+function tokensFromNorm(normalized: string): string[] { return normalized ? normalized.split(' ') : []; }
+function tokens(value: unknown): string[] { return tokensFromNorm(normalize(value)); }
 function tokenMatches(token: string, candidates: string[]): boolean {
   return candidates.some(candidate => candidate === token || candidate.startsWith(token) || similarity(token, candidate) >= 82);
 }

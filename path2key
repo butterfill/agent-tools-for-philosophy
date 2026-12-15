@@ -66,49 +66,45 @@ if ! command -v cite2bib >/dev/null 2>&1; then
 fi
 
 input_path="$1"
-# Derive basename and stem (drop last extension only)
-basename=$(basename "$input_path")
+# Derive basename and stem (drop last extension only) using bash builtins
+trimmed_path="${input_path%/}"
+[[ -z "$trimmed_path" ]] && trimmed_path="$input_path"
+basename="${trimmed_path##*/}"
 stem="${basename%.*}"
 [[ -z "$stem" ]] && stem="$basename"
 
 # Extract last word token from stem (whitespace-delimited); if no whitespace, use whole stem
-last_word=$(awk 'NF{print $NF}' <<< "${stem}" || true)
-[[ -z "$last_word" ]] && last_word="$stem"
+read -r -a stem_words <<< "$stem"
+if [[ ${#stem_words[@]} -gt 0 ]]; then
+  last_word="${stem_words[${#stem_words[@]}-1]}"
+else
+  last_word="$stem"
+fi
+
+ENTRY_KEY_RE='^[[:space:]]*@[A-Za-z]+\{([^,]+),'
 
 # Helper: try to get canonical key from cite2bib output
 canonical_key_from_cite() {
-  local probe="$1"
-  local first
-  if ! first=$(cite2bib "$probe" 2>/dev/null | sed -n '1p'); then
+  local probe="$1" first=""
+  if ! IFS= read -r first < <(cite2bib "$probe" 2>/dev/null); then
     return 1
   fi
-  if [[ -z "$first" ]]; then
-    return 1
-  fi
-  # Extract @type{key,
-  local key
-  key=$(sed -n -E 's/^[[:space:]]*@[A-Za-z]+[{]([^,]+),.*/\1/p' <<< "$first")
-  if [[ -n "$key" ]]; then
-    printf '%s\n' "$key"
+  if [[ "$first" =~ $ENTRY_KEY_RE ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
     return 0
   fi
   return 1
 }
 
-# 1) Filename heuristic: reinsert colon before 4-digit year (portable BSD/GNU sed)
+# 1) Filename heuristic: reinsert colon before 4-digit year.
+# cite2bib already falls back to colon-stripped normalization, so a single call
+# covers both colon_key and last_word.
+COLON_HEURISTIC_RE='^([A-Za-z][A-Za-z0-9-]*)((19|20)[0-9]{2})(.*)$'
 colon_key="$last_word"
-colon_tmp=$(sed -E 's/^([A-Za-z][A-Za-z0-9-]*)((19|20)[0-9]{2})(.*)$/\1:\2\4/' <<< "$last_word" || true)
-if [[ -n "$colon_tmp" && "$colon_tmp" != "$last_word" ]]; then
-  colon_key="$colon_tmp"
+if [[ "$last_word" =~ $COLON_HEURISTIC_RE ]]; then
+  colon_key="${BASH_REMATCH[1]}:${BASH_REMATCH[2]}${BASH_REMATCH[4]}"
 fi
-# Only try if we changed something or even if same; cite2bib will validate
 if key=$(canonical_key_from_cite "$colon_key" 2>/dev/null); then
-  printf '%s\n' "$key"
-  exit 0
-fi
-
-# Try without colon (some environments rely on normalized input; we still extract canonical)
-if key=$(canonical_key_from_cite "$last_word" 2>/dev/null); then
   printf '%s\n' "$key"
   exit 0
 fi

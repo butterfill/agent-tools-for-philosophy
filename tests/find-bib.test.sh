@@ -99,7 +99,35 @@ _missing_primary_is_configuration_error() {
 }
 it_in_tmpdir "reports unavailable canonical primary data as configuration error" _missing_primary_is_configuration_error
 
-# 4) --cat still delegates artifact production to cite2bib.
+# 4) --cat follows cite2bib lookup precedence and respects PATH overrides.
+_batch_cat_order() {
+  local tmpdir="$1" out
+  cat > "$tmpdir/entries.bib" <<'BIB'
+@book{steward2009_animal, title={Fallback}}
+@book{steward2010_followup, title={Later}}
+@book{steward:2009_animal,
+  title={Exact}
+}
+BIB
+  out=$(BIB_FILE="$tmpdir/entries.bib" BIB_JSON="$FIXTURE_JSON" ZOTERO_JSON="$FIXTURE_ZOTERO" \
+    "$TOOL" --author steward --cat) || return 1
+  [[ "$out" == $'@book{steward:2009_animal,\n  title={Exact}\n}\n@book{steward2010_followup, title={Later}}' ]]
+}
+it_in_tmpdir "prefers exact BibTeX and emits normalized fallbacks in catalogue order" _batch_cat_order
+
+_custom_resolver() {
+  local tmpdir="$1" out
+  cat > "$tmpdir/cite2bib" <<'SH'
+#!/usr/bin/env bash
+printf 'custom %s\n' "$1"
+SH
+  chmod +x "$tmpdir/cite2bib"
+  out=$(PATH="$tmpdir:$PATH" BIB_JSON="$FIXTURE_JSON" ZOTERO_JSON="$FIXTURE_ZOTERO" \
+    "$TOOL" --author smith --cat) || return 1
+  [[ "$out" == "custom smith:2021_joint" ]]
+}
+it_in_tmpdir "honors a custom cite2bib on PATH" _custom_resolver
+
 if command -v cite2bib >/dev/null 2>&1; then
   it "emits BibTeX via --cat for smith:2021_joint" \
     has_line_matching '^@\w+\{smith:2021_joint,' \
