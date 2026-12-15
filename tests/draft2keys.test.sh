@@ -53,4 +53,12 @@ EOF
 
 it "handles tricky LaTeX and Pandoc cases from fixture without false positives" fixture_bugs_is_handled
 
+_tabs_in_citation() {
+  local draft="$1/draft.md" out
+  printf '%s\n' $'@third \\cite{first,\tsecond} @first' > "$draft"
+  out=$("$TOOL" "$draft") || return 1
+  [[ "$out" == $'first\nsecond\nthird' ]]
+}
+it_in_tmpdir "keeps tab-separated LaTeX keys ahead of unique Pandoc keys" _tabs_in_citation
+
 complete_suite

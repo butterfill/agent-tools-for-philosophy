@@ -192,68 +192,49 @@ def _extract_bib_entries(
     norm_matches: dict[str, str] = {}
 
     with bib_file.open("r", encoding="utf-8", errors="replace") as fh:
-        capturing_key: str | None = None
-        capturing_norm: str | None = None
-        depth = 0
-        buf: list[str] = []
-
         for line in fh:
-            if capturing_key is None and capturing_norm is None:
-                match = _BIB_ENTRY_START_RE.match(line)
-                if match is None:
-                    continue
-                entry_key = match.group(1)
-                entry_norm = entry_key.replace(":", "")
-                need_exact = entry_key in wanted_exact and entry_key not in exact_matches
-                need_norm = entry_norm in wanted_norm and entry_norm not in norm_matches
-                if not (need_exact or need_norm):
-                    continue
-                capturing_key = entry_key if need_exact else None
-                capturing_norm = entry_norm if need_norm else None
-                buf = [line]
-                depth = line.count("{") - line.count("}")
-                if depth <= 0:
-                    text = "".join(buf)
-                    if capturing_key is not None:
-                        exact_matches[capturing_key] = text
-                    if capturing_norm is not None:
-                        norm_matches[capturing_norm] = text
-                    capturing_key = None
-                    capturing_norm = None
-                    if len(exact_matches) == len(wanted_exact):
-                        break
-            else:
-                buf.append(line)
-                depth += line.count("{") - line.count("}")
-                if depth <= 0:
-                    text = "".join(buf)
-                    if capturing_key is not None:
-                        exact_matches[capturing_key] = text
-                    if capturing_norm is not None:
-                        norm_matches[capturing_norm] = text
-                    capturing_key = None
-                    capturing_norm = None
-                    if len(exact_matches) == len(wanted_exact):
-                        break
+            match = _BIB_ENTRY_START_RE.match(line)
+            if match is None:
+                continue
+            key = match.group(1)
+            norm = key.replace(":", "")
+            need_exact = key in wanted_exact and key not in exact_matches
+            need_norm = norm in wanted_norm and norm not in norm_matches
+            if not (need_exact or need_norm):
+                continue
 
-        if capturing_key is not None or capturing_norm is not None:
-            text = "".join(buf)
-            if capturing_key is not None:
-                exact_matches[capturing_key] = text
-            if capturing_norm is not None:
-                norm_matches[capturing_norm] = text
+            lines = [line]
+            depth = line.count("{") - line.count("}")
+            while depth > 0 and (line := next(fh, "")):
+                lines.append(line)
+                depth += line.count("{") - line.count("}")
+            text = "".join(lines)
+            if need_exact:
+                exact_matches[key] = text
+            if need_norm:
+                norm_matches[norm] = text
+            if len(exact_matches) == len(wanted_exact):
+                break
 
     return exact_matches, norm_matches
 
 
 def _emit_cat(entries: list[dict[str, Any]]) -> int:
-    if shutil.which("cite2bib") is None:
+    cite2bib = shutil.which("cite2bib")
+    if cite2bib is None:
         print("find-bib: cite2bib not found for --cat", file=sys.stderr)
         return 2
 
     keys = [key for key in (_key_of(entry) for entry in entries) if key]
     if not keys:
         return 1
+
+    # Respect a custom resolver on PATH. Only batch the bundled implementation.
+    if Path(cite2bib).resolve() != SCRIPT_DIR / "cite2bib":
+        import subprocess
+
+        statuses = [subprocess.run([cite2bib, key], check=False).returncode for key in keys]
+        return int(any(statuses))
 
     bib_file = Path(os.environ.get("BIB_FILE") or (Path.home() / "endnote" / "phd_biblio.bib"))
     if not bib_file.is_file():
@@ -308,7 +289,11 @@ def main(argv: list[str]) -> int:
         return 2
 
     if cat_mode:
-        return _emit_cat(entries)
+        try:
+            return _emit_cat(entries)
+        except OSError as exc:
+            print(f"find-bib: {exc}", file=sys.stderr)
+            return 1
 
     keys = [key for key in (_key_of(entry) for entry in entries) if key]
     if not keys:

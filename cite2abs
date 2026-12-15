@@ -98,7 +98,7 @@ fi
 
 resolved_any=false
 
-BRACE_KEY_RE='\{([^}]+)\}'
+BRACE_KEY_RE='.*\{([^}]+)\}'
 
 resolve_one() {
   local input="$1"

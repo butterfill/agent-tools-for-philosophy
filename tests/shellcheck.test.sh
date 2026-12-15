@@ -24,7 +24,7 @@ while IFS= read -r path; do
       ;;
     *)
       first_line=$(head -n 1 -- "$path" 2>/dev/null || true)
-      if printf '%s\n' "$first_line" | grep -Eq '^#!.*([/[:space:]])(bash|dash|ash|ksh|zsh|sh)([[:space:]]|$)'; then
+      if grep -Eq '^#!.*([/[:space:]])(bash|dash|ash|ksh|zsh|sh)([[:space:]]|$)' <<< "$first_line"; then
         scripts[${#scripts[@]}]="$path"
       fi
       ;;

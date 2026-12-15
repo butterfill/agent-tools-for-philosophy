@@ -2,6 +2,7 @@ import json
 from datetime import datetime, timezone
 
 from agent_tools import ReferenceCatalog
+from agent_tools.bibliography import BibliographyIndex
 from agent_tools.reference_catalog import is_recent, parse_references
 
 NOW = datetime(2026, 7, 20, tzinfo=timezone.utc).timestamp() * 1000
@@ -9,6 +10,30 @@ NOW = datetime(2026, 7, 20, tzinfo=timezone.utc).timestamp() * 1000
 
 def write(path, rows):
     path.write_text(json.dumps(rows), encoding="utf-8")
+
+
+def test_search_records_are_lazy_and_shared_across_scopes(tmp_path, monkeypatch):
+    primary, secondary = tmp_path / "primary.json", tmp_path / "secondary.json"
+    write(primary, [{"id": "shared", "title": "Primary"}])
+    write(secondary, [{"id": "other"}, {"id": "shared", "title": "Secondary"}])
+    built = []
+    build = BibliographyIndex.build_search_record
+
+    def track(entry):
+        built.append(entry["id"])
+        return build(entry)
+
+    monkeypatch.setattr(BibliographyIndex, "build_search_record", staticmethod(track))
+    catalog = ReferenceCatalog(primary, secondary)
+    assert len(catalog) == 1
+    assert [hit.key for hit in catalog.search_hits("")] == ["shared"]
+    assert [hit.key for hit in catalog.search_hits("", scope="all")] == ["shared", "other"]
+    assert not built
+    catalog.search("Primary", scope="primary")
+    assert built == ["shared"]
+    assert catalog.search("Primary", scope="secondary")[0]["id"] == "shared"
+    catalog.search("Primary", scope="all")
+    assert built == ["shared", "other"]
 
 
 def test_source_policy_and_precedence(tmp_path):

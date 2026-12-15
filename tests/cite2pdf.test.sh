@@ -162,4 +162,12 @@ it "falls back to cite2md when direct lookup fails" fallback_uses_cite2md_when_f
 it "opens viewer when --open is set while printing the path" open_flag_invokes_viewer_and_prints_path
 it_in_tmpdir "reports standardized missing message and exits with 1" _missing_key_reports_standard_message
 
+_batch_case() {
+  local papers="$1" out
+  touch "$papers/Alpha.pdf" "$papers/Beta.pdf"
+  out=$(PAPERS_DIR="$papers" "$TOOL" alpha Beta) || return 1
+  [[ "$out" == "$papers/Alpha.pdf"$'\n'"$papers/Beta.pdf" ]]
+}
+it_in_tmpdir "applies fd smart case independently to each key" _batch_case
+
 complete_suite

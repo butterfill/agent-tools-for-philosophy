@@ -112,7 +112,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Collect inputs: remaining args or stdin if none
-declare -a INPUTS
+declare -a INPUTS=()
 if [[ $# -gt 0 ]]; then
   while [[ $# -gt 0 ]]; do
     INPUTS+=("$1"); shift
@@ -130,12 +130,12 @@ if [[ ${#INPUTS[@]} -eq 0 ]]; then
   exit 2
 fi
 
-declare -a KEYS
+declare -a KEYS=()
 missing_log_file="missing-fulltext.txt"
 action_failed=false
 missing_any=false
 
-LATEX_CITE_RE='\\cite[A-Za-z]*\*?[[:space:]]*(\[[^]]*\][[:space:]]*)*\{([^{}%]+)\}'
+LATEX_CITE_RE='.*\\cite[A-Za-z]*\*?[[:space:]]*(\[[^]]*\][[:space:]]*)*\{([^{}%]+)\}'
 
 add_comma_separated_keys() {
   local group="$1" key
@@ -144,7 +144,7 @@ add_comma_separated_keys() {
   for key in "${parts[@]}"; do
     key="${key#"${key%%[![:space:]]*}"}"
     key="${key%"${key##*[![:space:]]}"}"
-    [[ -n "$key" ]] && KEYS+=("$key")
+    if [[ -n "$key" ]]; then KEYS+=("$key"); fi
   done
 }
 
@@ -153,7 +153,7 @@ add_raw_keys() {
   local -a parts=()
   read -r -a parts <<< "$raw"
   for key in "${parts[@]}"; do
-    [[ -n "$key" ]] && KEYS+=("$key")
+    if [[ -n "$key" ]]; then KEYS+=("$key"); fi
   done
 }
 
@@ -198,7 +198,7 @@ done
 
 # Batch filesystem lookup: single fd pass for all keys (or -1 for single key).
 if [[ ${#KEYS[@]} -eq 1 ]]; then
-  if [[ -n "${KEYS[0]}" ]]; then
+  if [[ -n "${NORMKEYS[0]}" ]]; then
     escape_regex_reply "${NORMKEYS[0]}"
     file=$(env FD_OPTIONS="$FD_OPTIONS_OVERRIDE" fd -1 -a -t f --regex "${REPLY}\\.md$" "$PAPERS_DIR" || true)
     RESOLVED[0]="$file"
@@ -218,17 +218,21 @@ else
   if [[ -n "$pattern" ]]; then
     while IFS= read -r match_path; do
       [[ -n "$match_path" ]] && fd_matches+=("$match_path")
-    done < <(env FD_OPTIONS="$FD_OPTIONS_OVERRIDE" fd -a -t f --regex "(${pattern})\\.md$" "$PAPERS_DIR" || true)
+    done < <(env FD_OPTIONS="$FD_OPTIONS_OVERRIDE" fd -i -a -t f --regex "(${pattern})\\.md$" "$PAPERS_DIR" || true)
   fi
   for i in "${!NORMKEYS[@]}"; do
     nk="${NORMKEYS[$i]}"
     [[ -z "$nk" ]] && continue
-    for match_path in "${fd_matches[@]}"; do
+    # fd applies smart case per pattern. Restore that choice per key.
+    if [[ "$nk" != *[[:upper:]]* ]]; then shopt -s nocasematch; fi
+    for j in "${!fd_matches[@]}"; do
+      match_path="${fd_matches[$j]}"
       if [[ "$match_path" == *"${nk}.md" ]]; then
         RESOLVED[i]="$match_path"
         break
       fi
     done
+    shopt -u nocasematch
   done
 fi
 
@@ -241,60 +245,29 @@ for i in "${!KEYS[@]}"; do
 done
 
 if [[ ${#unresolved_indices[@]} -gt 0 && -f "$INDEX_FILE" ]] && command -v jq >/dev/null 2>&1; then
-  unresolved_keys_nl=""
-  unresolved_nkeys_nl=""
-  for i in "${unresolved_indices[@]}"; do
-    unresolved_keys_nl+="${KEYS[$i]}"$'\n'
-    unresolved_nkeys_nl+="${NORMKEYS[$i]}"$'\n'
-  done
-  declare -a idx_exact_k=()
-  declare -a idx_exact_v=()
-  declare -a idx_norm_k=()
-  declare -a idx_norm_v=()
-  while IFS=$'\t' read -r kind match_key rel_path; do
-    [[ -z "$rel_path" ]] && continue
-    if [[ "$kind" == "E" ]]; then
-      idx_exact_k+=("$match_key")
-      idx_exact_v+=("$rel_path")
-    elif [[ "$kind" == "N" ]]; then
-      idx_norm_k+=("$match_key")
-      idx_norm_v+=("$rel_path")
-    fi
-  done < <(jq -r --arg keys "$unresolved_keys_nl" --arg nkeys "$unresolved_nkeys_nl" '
-    (reduce ($keys | split("\n")[] | select(length > 0)) as $x ({}; .[$x] = true)) as $kset |
-    (reduce ($nkeys | split("\n")[] | select(length > 0)) as $x ({}; .[$x] = true)) as $nset |
-    (.path // .filename // "") as $rel |
-    select($rel != "") |
-    (.key // "") as $k |
-    if $kset[$k] then "E\t\($k)\t\($rel)"
-    else
-      ($k | gsub(":"; "")) as $nk |
-      if $nset[$nk] then "N\t\($nk)\t\($rel)" else empty end
-    end
-  ' "$INDEX_FILE" 2>/dev/null || true)
-
-  for i in "${unresolved_indices[@]}"; do
-    bk="${KEYS[$i]}"
-    nk="${NORMKEYS[$i]}"
-    rel=""
-    for j in "${!idx_exact_k[@]}"; do
-      if [[ "${idx_exact_k[$j]}" == "$bk" ]]; then
-        rel="${idx_exact_v[$j]}"
-        break
-      fi
-    done
-    if [[ -z "$rel" ]]; then
-      for j in "${!idx_norm_k[@]}"; do
-        if [[ "${idx_norm_k[$j]}" == "$nk" ]]; then
-          rel="${idx_norm_v[$j]}"
-          break
-        fi
-      done
-    fi
-    if [[ -n "$rel" ]]; then
-      RESOLVED[i]="$PAPERS_DIR/$rel"
-    fi
-  done
+  # Build lookup sets once for the entire JSONL stream. Each row can supply
+  # both an exact hit and a fallback for another spelling of the same key.
+  while IFS=$'\t' read -r i rel; do
+    RESOLVED[i]="$PAPERS_DIR/$rel"
+  done < <(
+    for i in "${unresolved_indices[@]}"; do
+      printf '%s\t%s\n' "$i" "${KEYS[$i]}"
+    done | jq -nr --rawfile requests /dev/stdin '
+      ($requests | split("\n") | map(select(length > 0) | split("\t"))) as $rows |
+      (reduce $rows[][1] as $key ({}; .[($key | gsub(":"; ""))] = true)) as $wanted |
+      reduce inputs as $entry ({};
+        ($entry.key // "") as $key |
+        ($key | gsub(":"; "")) as $norm |
+        ($entry.path // $entry.filename // "") as $path |
+        if $wanted[$norm] and $path != "" then
+          .exact[$key] //= $path | .normalized[$norm] //= $path
+        else . end
+      ) |
+      $rows[] as [$i, $key] |
+      (.exact[$key] // .normalized[($key | gsub(":"; ""))] // empty) as $path |
+      "\($i)\t\($path)"
+    ' "$INDEX_FILE" 2>/dev/null || true
+  )
 fi
 
 emit_one() {

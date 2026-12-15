@@ -110,7 +110,7 @@ fi
 resolved_any=false
 action_failed=false
 
-BRACE_KEY_RE='\{([^}]+)\}'
+BRACE_KEY_RE='.*\{([^}]+)\}'
 
 extract_key_reply() {
   local token="$1"
@@ -254,17 +254,21 @@ if command -v fd >/dev/null 2>&1; then
     if [[ -n "$pattern" ]]; then
       while IFS= read -r match_path; do
         [[ -n "$match_path" ]] && fd_matches+=("$match_path")
-      done < <(env FD_OPTIONS="$FD_OPTIONS_OVERRIDE" fd -a -t f --regex "(${pattern})\\.pdf$" "$PAPERS_DIR" || true)
+      done < <(env FD_OPTIONS="$FD_OPTIONS_OVERRIDE" fd -i -a -t f --regex "(${pattern})\\.pdf$" "$PAPERS_DIR" || true)
     fi
     for i in "${!NORMKEYS[@]}"; do
       nk="${NORMKEYS[$i]}"
       [[ -z "$nk" ]] && continue
-      for match_path in "${fd_matches[@]}"; do
+      # fd applies smart case per pattern. Restore that choice per key.
+      if [[ "$nk" != *[[:upper:]]* ]]; then shopt -s nocasematch; fi
+      for j in "${!fd_matches[@]}"; do
+        match_path="${fd_matches[$j]}"
         if [[ "$match_path" == *"${nk}.pdf" && -f "$match_path" ]]; then
           RESOLVED[i]="$match_path"
           break
         fi
       done
+      shopt -u nocasematch
     done
   fi
 fi

@@ -1,6 +1,7 @@
 import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { BibliographyIndex } from '../src/bibliography';
 import { ReferenceCatalog, isRecent, parseReferences } from '../src/reference-catalog';
 
 const NOW = Date.UTC(2026, 6, 20);
@@ -18,6 +19,28 @@ describe('ReferenceCatalog', () => {
   });
 
   afterEach(async () => rm(dir, { recursive: true, force: true }));
+
+  test('builds search records lazily and shares them across scopes', async () => {
+    await json(primary, [{ id: 'shared', title: 'Primary' }]);
+    await json(secondary, [{ id: 'other' }, { id: 'shared', title: 'Secondary' }]);
+    const build = jest.spyOn(BibliographyIndex, 'buildBaseRecord');
+    const catalog = new ReferenceCatalog({ primaryPath: primary, secondaryPath: secondary });
+    try {
+      await catalog.start();
+      expect(catalog.length).toBe(1);
+      expect(catalog.searchHits('').map(hit => hit.key)).toEqual(['shared']);
+      expect(catalog.searchHits('', 20, 'all').map(hit => hit.key)).toEqual(['shared', 'other']);
+      expect(build).not.toHaveBeenCalled();
+      catalog.search('Primary', 1, 'primary');
+      expect(build).toHaveBeenCalledTimes(1);
+      expect(catalog.search('Primary', 1, 'secondary')[0].id).toBe('shared');
+      catalog.search('Primary', 1, 'all');
+      expect(build).toHaveBeenCalledTimes(2);
+    } finally {
+      catalog.close();
+      build.mockRestore();
+    }
+  });
 
   test('implements source policy and primary precedence', async () => {
     await json(primary, [

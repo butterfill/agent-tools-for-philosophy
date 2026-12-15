@@ -53,7 +53,7 @@ fi
 input="$1"
 
 # Extract bibkey if LaTeX citation; otherwise use input as key
-BRACE_KEY_RE='\{([^}]+)\}'
+BRACE_KEY_RE='.*\{([^}]+)\}'
 if [[ "$input" =~ $BRACE_KEY_RE ]]; then
   bibkey="${BASH_REMATCH[1]}"
 else
@@ -72,96 +72,41 @@ if [ ! -f "$BIB_FILE" ]; then
   exit 1
 fi
 
-# Try exact key match first: stop at first match (-m 1) and seek directly via byte offset (-b)
-rg_out=$(RIPGREP_CONFIG_PATH="$RG_CONFIG_PATH" rg -b -m 1 "^[[:space:]]*@[A-Za-z]+\{${bibkey}," "$BIB_FILE" || true)
+# Quote regex metacharacters so an exact lookup cannot select a different key.
+literal_key=$(printf '%s\n' "$bibkey" | sed 's/[][\\.^$*+?(){}|]/\\&/g')
+rg_out=$(RIPGREP_CONFIG_PATH="$RG_CONFIG_PATH" rg -b -m 1 "^[[:space:]]*@[A-Za-z]+\{${literal_key}," -- "$BIB_FILE" || true)
 byte_offset="${rg_out%%:*}"
 
-if [[ "${byte_offset:-}" =~ ^[0-9]+$ ]]; then
-  tail -c "+$((byte_offset + 1))" "$BIB_FILE" | awk '
-    {
+# Use the same portable extractor for a seek to an exact hit and a full
+# scan for a colon-normalized hit.
+awk_impl=${CITE2BIB_AWK_IMPL:-awk}
+if [[ "$awk_impl" != gawk ]]; then awk_impl="awk"; fi
+extract_entry() {
+  NORMALIZED_KEY="$normkey" "$awk_impl" -v found="$1" '
+    !found && /^[[:space:]]*@[A-Za-z]+\{[^,]+,/ {
+      key = $0
+      sub(/^[[:space:]]*@[A-Za-z]+\{/, "", key)
+      sub(/,.*/, "", key)
+      gsub(/:/, "", key)
+      found = (key == ENVIRON["NORMALIZED_KEY"])
+    }
+    found {
       line = $0
-      opens = gsub(/\{/, "{", line)
-      closes = gsub(/\}/, "}", line)
-      depth += opens - closes
+      depth += gsub(/\{/, "{", line) - gsub(/\}/, "}", line)
       print
       if (depth <= 0) exit
     }
+    END { if (!found || !NR) exit 1 }
   '
+}
+
+if [[ "$byte_offset" =~ ^[0-9]+$ ]]; then
+  # awk closes the pipe at the end of the entry. A long tail then gets SIGPIPE.
+  { tail -c "+$((byte_offset + 1))" "$BIB_FILE" || [[ $? == 141 ]]; } | extract_entry 1
   exit 0
 fi
-
-# Fallback: single-pass match & extract on normalized key (colons removed).
-# Prefer gawk for speed (capture array in match), else POSIX awk path.
-# Allow override via CITE2BIB_AWK_IMPL=awk|gawk for testing.
-awk_impl=${CITE2BIB_AWK_IMPL:-}
-if [ "$awk_impl" = "gawk" ]; then
-  : # force gawk path below
-elif [ "$awk_impl" = "awk" ]; then
-  : # force awk path below
-elif command -v gawk >/dev/null 2>&1; then
-  awk_impl="gawk"
-else
-  awk_impl="awk"
-fi
-
-if [ "$awk_impl" = "gawk" ]; then
-  if gawk -v nk="$normkey" '
-    found {
-      line = $0
-      opens = gsub(/\{/, "{", line)
-      closes = gsub(/\}/, "}", line)
-      depth += opens - closes
-      print
-      if (depth <= 0) exit 0
-      next
-    }
-    match($0, /^[[:space:]]*@[A-Za-z]+\{([^,]+),/, m) {
-      key = m[1]; gsub(":", "", key)
-      if (key == nk) {
-        found = 1
-        line = $0
-        opens = gsub(/\{/, "{", line)
-        closes = gsub(/\}/, "}", line)
-        depth = opens - closes
-        print
-        if (depth <= 0) exit 0
-      }
-    }
-    END { if (!found) exit 1 }
-  ' "$BIB_FILE"; then
-    exit 0
-  fi
-else # POSIX awk
-  if awk -v nk="$normkey" '
-    found {
-      line = $0
-      opens = gsub(/\{/, "{", line)
-      closes = gsub(/\}/, "}", line)
-      depth += opens - closes
-      print
-      if (depth <= 0) exit 0
-      next
-    }
-    $0 ~ /^[[:space:]]*@[A-Za-z]+\{/ {
-      line = $0
-      sub(/^[[:space:]]*@[A-Za-z]+\{/, "", line)
-      key = line
-      sub(/,.*/, "", key)
-      gsub(":", "", key)
-      if (key == nk) {
-        found = 1
-        line = $0
-        opens = gsub(/\{/, "{", line)
-        closes = gsub(/\}/, "}", line)
-        depth = opens - closes
-        print
-        if (depth <= 0) exit 0
-      }
-    }
-    END { if (!found) exit 1 }
-  ' "$BIB_FILE"; then
-    exit 0
-  fi
+if extract_entry 0 < "$BIB_FILE"; then
+  exit 0
 fi
 
 # Not found: standardized stderr and log to ./missing-keys.txt
