@@ -53,8 +53,9 @@ fi
 input="$1"
 
 # Extract bibkey if LaTeX citation; otherwise use input as key
-if [[ "$input" =~ \{[^}]+\} ]]; then
-  bibkey=$(printf '%s\n' "$input" | sed -n 's/.*{\([^}]*\)}.*/\1/p')
+BRACE_KEY_RE='\{([^}]+)\}'
+if [[ "$input" =~ $BRACE_KEY_RE ]]; then
+  bibkey="${BASH_REMATCH[1]}"
 else
   bibkey="$input"
 fi
@@ -64,28 +65,32 @@ if [ -z "$bibkey" ]; then
   exit 2
 fi
 
-normkey=$(printf '%s' "$bibkey" | tr -d ':')
+normkey="${bibkey//:/}"
 
 if [ ! -f "$BIB_FILE" ]; then
   echo "BibTeX file not found: $BIB_FILE" >&2
   exit 1
 fi
 
-# Function: print the entry starting at a line number
-extract_from_line() {
-  local start_line="$1"
-  awk -v start="$start_line" 'NR<start{next} { if (!started) started=1; line=$0; opens=gsub(/\{/ ,"{", line); closes=gsub(/\}/ ,"}", line); depth+=opens-closes; print; if (started && depth<=0) exit }' "$BIB_FILE"
-}
+# Try exact key match first: stop at first match (-m 1) and seek directly via byte offset (-b)
+rg_out=$(RIPGREP_CONFIG_PATH="$RG_CONFIG_PATH" rg -b -m 1 "^[[:space:]]*@[A-Za-z]+\{${bibkey}," "$BIB_FILE" || true)
+byte_offset="${rg_out%%:*}"
 
-# Try exact key match first
-start_line=$(RIPGREP_CONFIG_PATH="$RG_CONFIG_PATH" rg -n "^[[:space:]]*@[A-Za-z]+\{${bibkey}," "$BIB_FILE" | head -n1 | cut -d: -f1 || true)
-
-if [[ "${start_line:-}" =~ ^[0-9]+$ ]]; then
-  extract_from_line "$start_line"
+if [[ "${byte_offset:-}" =~ ^[0-9]+$ ]]; then
+  tail -c "+$((byte_offset + 1))" "$BIB_FILE" | awk '
+    {
+      line = $0
+      opens = gsub(/\{/, "{", line)
+      closes = gsub(/\}/, "}", line)
+      depth += opens - closes
+      print
+      if (depth <= 0) exit
+    }
+  '
   exit 0
 fi
 
-# Fallback: match on normalized key (colons removed)
+# Fallback: single-pass match & extract on normalized key (colons removed).
 # Prefer gawk for speed (capture array in match), else POSIX awk path.
 # Allow override via CITE2BIB_AWK_IMPL=awk|gawk for testing.
 awk_impl=${CITE2BIB_AWK_IMPL:-}
@@ -100,31 +105,63 @@ else
 fi
 
 if [ "$awk_impl" = "gawk" ]; then
-  start_line=$(gawk -v nk="$normkey" '
-    match($0, /^[[:space:]]*@[A-Za-z]+\{([^,]+),/, m) {
-      key=m[1]; gsub(":","",key);
-      if (key==nk) { print NR; exit }
+  if gawk -v nk="$normkey" '
+    found {
+      line = $0
+      opens = gsub(/\{/, "{", line)
+      closes = gsub(/\}/, "}", line)
+      depth += opens - closes
+      print
+      if (depth <= 0) exit 0
+      next
     }
-  ' "$BIB_FILE")
+    match($0, /^[[:space:]]*@[A-Za-z]+\{([^,]+),/, m) {
+      key = m[1]; gsub(":", "", key)
+      if (key == nk) {
+        found = 1
+        line = $0
+        opens = gsub(/\{/, "{", line)
+        closes = gsub(/\}/, "}", line)
+        depth = opens - closes
+        print
+        if (depth <= 0) exit 0
+      }
+    }
+    END { if (!found) exit 1 }
+  ' "$BIB_FILE"; then
+    exit 0
+  fi
 else # POSIX awk
-  start_line=$(awk -v nk="$normkey" '
-    # Portable POSIX AWK: avoid capture arrays
+  if awk -v nk="$normkey" '
+    found {
+      line = $0
+      opens = gsub(/\{/, "{", line)
+      closes = gsub(/\}/, "}", line)
+      depth += opens - closes
+      print
+      if (depth <= 0) exit 0
+      next
+    }
     $0 ~ /^[[:space:]]*@[A-Za-z]+\{/ {
       line = $0
-      # Strip prefix up to the first "{"
       sub(/^[[:space:]]*@[A-Za-z]+\{/, "", line)
-      # Key is up to the first comma
       key = line
       sub(/,.*/, "", key)
       gsub(":", "", key)
-      if (key == nk) { print NR; exit }
+      if (key == nk) {
+        found = 1
+        line = $0
+        opens = gsub(/\{/, "{", line)
+        closes = gsub(/\}/, "}", line)
+        depth = opens - closes
+        print
+        if (depth <= 0) exit 0
+      }
     }
-  ' "$BIB_FILE")
-fi
-
-if [[ "${start_line:-}" =~ ^[0-9]+$ ]]; then
-  extract_from_line "$start_line"
-  exit 0
+    END { if (!found) exit 1 }
+  ' "$BIB_FILE"; then
+    exit 0
+  fi
 fi
 
 # Not found: standardized stderr and log to ./missing-keys.txt
