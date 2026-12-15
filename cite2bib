@@ -101,8 +101,9 @@ extract_entry() {
 }
 
 if [[ "$byte_offset" =~ ^[0-9]+$ ]]; then
-  # awk closes the pipe at the end of the entry. A long tail then gets SIGPIPE.
-  { tail -c "+$((byte_offset + 1))" "$BIB_FILE" || [[ $? == 141 ]]; } | extract_entry 1
+  # awk closes its input after the entry. Some runners ignore SIGPIPE,
+  # so tail can diagnose EPIPE instead. Let the extractor own the status.
+  extract_entry 1 < <(tail -c "+$((byte_offset + 1))" "$BIB_FILE" 2>/dev/null)
   exit 0
 fi
 if extract_entry 0 < "$BIB_FILE"; then

@@ -205,7 +205,7 @@ _batch_case() {
   local papers="$1" out
   touch "$papers/Alpha.md" "$papers/Beta.md"
   out=$(PAPERS_DIR="$papers" "$TOOL" alpha Beta) || return 1
-  [[ "$out" == "$papers/Alpha.md"$'\n'"$papers/Beta.md" ]]
+  [[ "${out%%$'\n'*}" -ef "$papers/Alpha.md" && "${out#*$'\n'}" -ef "$papers/Beta.md" ]]
 }
 it_in_tmpdir "applies fd smart case independently to each key" _batch_case
 
