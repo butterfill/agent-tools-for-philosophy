@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import subprocess
 from dataclasses import dataclass
 from typing import Optional
@@ -67,8 +68,10 @@ class AgentTools:
 
     def get_md_content(self, key: str) -> Optional[str]:
         """Returns the full text content of the Markdown source."""
-        val = self._run(["cite2md", "--cat", key])
-        return val if val else None
+        md_path = self.get_md_path(key)
+        if not md_path:
+            return None
+        return Path(md_path).read_text(encoding="utf-8")
 
     def get_bib_entry(self, key: str) -> Optional[str]:
         """Returns the raw BibTeX entry for the given key."""
